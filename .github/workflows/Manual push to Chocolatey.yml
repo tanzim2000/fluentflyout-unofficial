@@ -1,20 +1,22 @@
 name: Manual Chocolatey Push
 
-# Manual trigger only. Use this ONLY for a manual resubmit - most commonly,
-# fixing a package that failed Chocolatey moderation and needs to be
-# re-uploaded as the SAME version number (Chocolatey's own rules require
-# the exact same version during moderation review), or pushing a clean final
-# version from binaries that were already built and smoke-tested. The normal
-# automated pipeline can't do either: publish-chocolatey always looks up the
-# highest existing version and pushes the next number up, so it would create
-# a NEW version and force a full rebuild rather than reusing what's already
-# published.
+# Manual trigger only. Use this ONLY for a manual push of a version that is
+# already published as a GitHub Release here - most commonly:
+#   - promoting an "-untested" build to a final (non-prerelease) Chocolatey
+#     version once it has been tested on a real machine,
+#   - fixing a package that failed Chocolatey moderation and needs to be
+#     re-uploaded as the SAME version number (Chocolatey's own rules require
+#     the exact same version during moderation review).
+# The normal automated pipeline can't do either: publish-chocolatey always
+# derives a new version number from the run number and rebuilds everything.
 #
 # This workflow does none of the app-building or signing - it assumes the
-# .msix files and signing.cer are already sitting in a GitHub Release (the
-# main pipeline's job), and only handles the Chocolatey packaging step:
-# download those files, compute their checksums, fill in the templates
-# from whatever's currently committed in chocolatey/, then pack and push.
+# .msix files, signing.cer and SHA256SUMS.txt are already sitting in a GitHub
+# Release (the main pipeline's job), and only handles the Chocolatey packaging
+# step: check the release is safe to push, download its files, verify them
+# against the release's own SHA256SUMS.txt, fill in the templates from
+# whatever's currently committed in chocolatey/, then pack, push, and confirm
+# the package actually shows up on the feed.
 #
 # The version is entered as four separate segments plus an untested toggle,
 # rather than one free-text string - this makes it structurally impossible
@@ -47,10 +49,34 @@ on:
 permissions:
   contents: read
 
+# Only one manual push at a time: two runs at once could race each other to
+# push the same version number.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   manual-push:
     name: Manually Pushing Chocolatey Version
     runs-on: windows-latest
+    # Normal runtime is a few minutes, plus up to three minutes of listing
+    # polling. This only triggers on a genuinely hung step, instead of
+    # GitHub's default six-hour limit.
+    timeout-minutes: 20
+    env:
+      # Inputs are passed to scripts through environment variables rather
+      # than pasted straight into the script text with ${{ }}. Pasting them in
+      # means a crafted input could become part of the script itself; an
+      # environment variable is always treated as plain data.
+      IN_MAJOR: ${{ inputs.major }}
+      IN_MINOR: ${{ inputs.minor }}
+      IN_PATCH: ${{ inputs.patch }}
+      IN_REVISION: ${{ inputs.revision }}
+      IN_UNTESTED: ${{ inputs.untested }}
+      # Lets the gh CLI talk to this repository's releases.
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Optional. The notification step is skipped when this is unset.
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
     steps:
       - uses: actions/checkout@v5
 
@@ -61,11 +87,11 @@ jobs:
           # explicitly and failed clearly here, rather than letting a typo
           # silently produce a malformed version that fails later, less
           # obviously, at the download or pack step.
-          $segments = @{
-            major    = "${{ inputs.major }}"
-            minor    = "${{ inputs.minor }}"
-            patch    = "${{ inputs.patch }}"
-            revision = "${{ inputs.revision }}"
+          $segments = [ordered]@{
+            major    = $env:IN_MAJOR
+            minor    = $env:IN_MINOR
+            patch    = $env:IN_PATCH
+            revision = $env:IN_REVISION
           }
           foreach ($name in $segments.Keys) {
             if ($segments[$name] -notmatch '^\d+$') {
@@ -76,49 +102,116 @@ jobs:
 
           $appVersion = "$($segments.major).$($segments.minor).$($segments.patch)"
           $pkgVersion = "$appVersion.$($segments.revision)"
-          if ("${{ inputs.untested }}" -eq 'true') {
+          if ($env:IN_UNTESTED -eq 'true') {
             $pkgVersion = "$pkgVersion-untested"
           }
 
           Write-Host "Chocolatey version to push: $pkgVersion"
           Write-Host "Corresponding app/GitHub release version: v$appVersion"
 
-          $repoBase = "https://github.com/${{ github.repository }}/releases/download/v$appVersion"
-          $files = @{
-            "x64.msix"     = "FluentFlyout_v${appVersion}_x64.msix"
-            "arm64.msix"   = "FluentFlyout_v${appVersion}_ARM64.msix"
-            "signing.cer"  = "signing.cer"
-          }
-
-          New-Item -ItemType Directory -Path release-files | Out-Null
-          foreach ($localName in $files.Keys) {
-            $remoteName = $files[$localName]
-            $url = "$repoBase/$remoteName"
-            $dest = "release-files\$localName"
-            Write-Host "Downloading $remoteName..."
-            try {
-              Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -ErrorAction Stop
-            } catch {
-              Write-Error "Failed to download $url - is there definitely a GitHub Release tagged v$appVersion with this file attached? $($_.Exception.Message)"
-              exit 1
-            }
-          }
-
           echo "pkg_version=$pkgVersion" >> $env:GITHUB_OUTPUT
           echo "app_version=$appVersion" >> $env:GITHUB_OUTPUT
 
-      - name: Compute checksums
+      # The main pipeline deliberately skips Chocolatey when a build was
+      # published degraded (as a GitHub prerelease, because the installer .exe
+      # failed smoke testing). This applies the same rule here, so a manual
+      # push can't quietly ship something the pipeline itself held back.
+      - name: Check the GitHub Release is safe to push
+        run: |
+          $tag = "v${{ steps.prep.outputs.app_version }}"
+
+          # gh prints JSON describing the release; ConvertFrom-Json turns it
+          # into an object whose fields we can read.
+          $json = gh release view $tag --json isDraft,isPrerelease,assets 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $json) {
+            Write-Error "No GitHub Release tagged $tag exists in this repository. Run the main pipeline first - this workflow only pushes an already-published release."
+            exit 1
+          }
+          $release = $json | ConvertFrom-Json
+
+          if ($release.isDraft) {
+            Write-Error "Release $tag is still a draft. Publish it first."
+            exit 1
+          }
+          if ($release.isPrerelease) {
+            Write-Error "Release $tag is marked as a prerelease, meaning its installer failed smoke testing, so the main pipeline held it back from Chocolatey. If you have since fixed it (for example with the Build Installer Only workflow), edit the release, untick 'Set as a pre-release', and re-run this workflow."
+            exit 1
+          }
+
+          $assetNames = $release.assets | ForEach-Object { $_.name }
+          $required = @(
+            "FluentFlyout_${tag}_x64.msix",
+            "FluentFlyout_${tag}_ARM64.msix",
+            "signing.cer",
+            "SHA256SUMS.txt"
+          )
+          $missing = $required | Where-Object { $assetNames -notcontains $_ }
+          if ($missing) {
+            Write-Error "Release $tag is missing required asset(s): $($missing -join ', ')."
+            exit 1
+          }
+          Write-Host "Release $tag is published, not a prerelease, and has every required file."
+
+      - name: Download release files
+        run: |
+          $tag = "v${{ steps.prep.outputs.app_version }}"
+          # Each --pattern names one exact file to fetch from the release.
+          gh release download $tag --dir release-files `
+            --pattern "FluentFlyout_${tag}_x64.msix" `
+            --pattern "FluentFlyout_${tag}_ARM64.msix" `
+            --pattern "signing.cer" `
+            --pattern "SHA256SUMS.txt"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Downloading the files for $tag failed."
+            exit 1
+          }
+
+      # Hashes the downloaded files ourselves AND checks them against the
+      # SHA256SUMS.txt published with the release. If the two ever disagree,
+      # a release file was replaced or corrupted after publishing, and the
+      # package must not be pushed with either set of values.
+      - name: Compute and verify checksums
         id: sums
         run: |
-          $x64Hash = (Get-FileHash -Path "release-files\x64.msix" -Algorithm SHA256).Hash
-          $armHash = (Get-FileHash -Path "release-files\arm64.msix" -Algorithm SHA256).Hash
-          $certHash = (Get-FileHash -Path "release-files\signing.cer" -Algorithm SHA256).Hash
-          Write-Host "x64:   $x64Hash"
-          Write-Host "ARM64: $armHash"
-          Write-Host "cert:  $certHash"
-          echo "x64_hash=$x64Hash" >> $env:GITHUB_OUTPUT
-          echo "arm_hash=$armHash" >> $env:GITHUB_OUTPUT
-          echo "cert_hash=$certHash" >> $env:GITHUB_OUTPUT
+          $tag = "v${{ steps.prep.outputs.app_version }}"
+          $files = [ordered]@{
+            x64  = "FluentFlyout_${tag}_x64.msix"
+            arm  = "FluentFlyout_${tag}_ARM64.msix"
+            cert = "signing.cer"
+          }
+
+          # SHA256SUMS.txt lines look like "<hash>  <filename>". Build a
+          # filename -> hash lookup table from them.
+          $published = @{}
+          foreach ($line in Get-Content "release-files\SHA256SUMS.txt") {
+            $parts = $line.Trim() -split '\s+'
+            if ($parts.Count -ge 2) { $published[$parts[1]] = $parts[0] }
+          }
+
+          $mismatch = $false
+          foreach ($key in $files.Keys) {
+            $fileName = $files[$key]
+            $actual = (Get-FileHash -Path "release-files\$fileName" -Algorithm SHA256).Hash
+            $expected = $published[$fileName]
+
+            if (-not $expected) {
+              Write-Host "::error::$fileName has no entry in SHA256SUMS.txt."
+              $mismatch = $true
+            } elseif ($actual -ne $expected) {
+              # PowerShell's -ne ignores upper/lower case, so hash casing
+              # differences don't cause false alarms.
+              Write-Host "::error::$fileName checksum mismatch. Downloaded: $actual | SHA256SUMS.txt: $expected"
+              $mismatch = $true
+            } else {
+              Write-Host "${fileName}: $actual (matches SHA256SUMS.txt)"
+            }
+            echo "${key}_hash=$actual" >> $env:GITHUB_OUTPUT
+          }
+
+          if ($mismatch) {
+            Write-Error "Release files do not match the release's own SHA256SUMS.txt. Not pushing."
+            exit 1
+          }
 
       - name: Fill in package templates
         run: |
@@ -139,7 +232,59 @@ jobs:
         run: |
           choco push "chocolatey\fluentflyout-unofficial.${{ steps.prep.outputs.pkg_version }}.nupkg" --source https://push.chocolatey.org/ --api-key "${{ secrets.CHOCO_API_KEY }}"
 
-      - name: Summary
+      # A successful push only means Chocolatey accepted the package for
+      # processing, not that it is live, so the listing is polled until the
+      # version actually appears. Same check as the main pipeline.
+      - name: Verify Chocolatey listing
         run: |
-          Write-Host "Pushed ${{ steps.prep.outputs.pkg_version }} to Chocolatey."
-          Write-Host "Check https://community.chocolatey.org/packages/fluentflyout-unofficial/${{ steps.prep.outputs.pkg_version }} to confirm it shows up."
+          $pkgVer = "${{ steps.prep.outputs.pkg_version }}"
+          $maxWaitSeconds = 180
+          $intervalSeconds = 20
+          $elapsed = 0
+          $verified = $false
+
+          while ($elapsed -lt $maxWaitSeconds) {
+            try {
+              $uri = "https://community.chocolatey.org/api/v2/Packages(Id='fluentflyout-unofficial',Version='$pkgVer')"
+              $resp = Invoke-RestMethod -Uri $uri -Method Get -ErrorAction Stop
+              if ($resp) { $verified = $true; break }
+            } catch {
+              # Not listed yet, or a transient error; keep polling.
+            }
+            Start-Sleep -Seconds $intervalSeconds
+            $elapsed += $intervalSeconds
+          }
+
+          if (-not $verified) {
+            Write-Error "Push succeeded, but $pkgVer was not found on the Chocolatey feed after ${maxWaitSeconds}s. It may still appear later - check the package page directly."
+            exit 1
+          }
+          Write-Host "$pkgVer is listed on Chocolatey."
+
+      # Sends exactly one notification per run, success or failure. always()
+      # makes this step run even when an earlier step failed; job.status is
+      # 'success' only if every earlier step succeeded.
+      - name: Notify result
+        if: always() && env.NTFY_TOPIC != ''
+        run: |
+          $pkgVer = "${{ steps.prep.outputs.pkg_version }}"
+          if (-not $pkgVer) { $pkgVer = "(invalid version input)" }
+          $runUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          if ("${{ job.status }}" -eq 'success') {
+            $title = "FluentFlyout Unofficial $pkgVer pushed to Chocolatey"
+            $priority = "default"
+            $tags = "white_check_mark"
+            $body = "Manual push of $pkgVer is live: https://community.chocolatey.org/packages/fluentflyout-unofficial/$pkgVer"
+          } else {
+            $title = "FluentFlyout Unofficial $pkgVer manual Chocolatey push failed"
+            $priority = "high"
+            $tags = "x"
+            $body = "The manual Chocolatey push did not complete. The failing step's log has the reason: $runUrl"
+          }
+
+          Invoke-RestMethod -Method Post -Uri "https://ntfy.sh/$env:NTFY_TOPIC" -Body $body -Headers @{
+            Title    = $title
+            Priority = $priority
+            Tags     = $tags
+          } | Out-Null
