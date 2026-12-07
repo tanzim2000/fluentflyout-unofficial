@@ -21,10 +21,10 @@
 #   - publish-report always runs and sends a single summary notification.
 #
 # STATE MODEL
-#   No state is stored in the repo. "What did we last build?" is answered by this
-#   repository's own GitHub Releases, so the pipeline is idempotent and self-healing:
-#   a failed run simply leaves the previous release as the newest, and the next
-#   scheduled run retries the same version.
+#   No state is stored in the repo. "Did we already build this version?" is
+#   answered by checking whether this repository has a GitHub Release with that
+#   exact tag, so the pipeline is idempotent and self-healing: a failed run leaves
+#   no release for that tag, and the next scheduled run retries the same version.
 #
 # REQUIRED SECRETS
 #   SIGNING_CERT_PFX_BASE64  Base64-encoded .pfx used to sign the .msix packages.
@@ -101,54 +101,72 @@ jobs:
 
       - id: check
         run: |
-          LATEST=$(curl -s https://api.github.com/repos/unchihugo/FluentFlyout/releases/latest | jq -r .tag_name)
+          # Upstream's newest stable release. /releases/latest is correct here:
+          # we only want to follow upstream's stable releases, not its prereleases.
+          LATEST=$(curl -s https://api.github.com/repos/unchihugo/FluentFlyout/releases/latest | jq -r '.tag_name // "null"' 2>/dev/null || echo "null")
+          LATEST="${LATEST:-null}"
 
-          # This repository's own newest release is the record of what was last
-          # built. Two deliberate choices here:
+          # If the upstream lookup failed (network blip, rate limit, odd
+          # response), there is nothing to compare against. Do nothing this
+          # run; the next scheduled run tries again.
+          if [ "$LATEST" = "null" ]; then
+            echo "Could not read upstream's latest release. Skipping this run."
+            echo "is_new_version=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # "Have we already built this version?" is answered by asking GitHub
+          # directly whether this repository has a release with that exact tag.
+          # This also finds degraded builds, because they are published as
+          # prereleases under the same tag.
           #
-          #   1. Uses /releases (list) rather than /releases/latest. The /latest
-          #      endpoint excludes prereleases, and degraded builds are published
-          #      as prereleases - ignoring them would make the pipeline rebuild
-          #      the same version on every cron tick.
-          #   2. Selects by max created_at rather than trusting index [0]. The
-          #      list endpoint's ordering is not documented or guaranteed.
+          # Why not compare against "our newest release"? Working out which
+          # release is newest from the list endpoint is unreliable: a release's
+          # created_at is the date of the COMMIT its tag points to, not the date
+          # the release was made. Our releases are all tagged on main, which
+          # rarely changes, so several releases can share the exact same
+          # created_at and the wrong one gets picked as "newest". That is what
+          # caused runs #403-#407 to fail.
           #
-          # A malformed or empty response falls back to "none", which reads as
-          # "nothing built yet" and allows the build to proceed.
-          RESPONSE=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            "https://api.github.com/repos/${{ github.repository }}/releases?per_page=10")
-          LAST_BUILT=$(echo "$RESPONSE" | jq -r 'if (type == "array") then (max_by(.created_at) // {}) | (.tag_name // "none") else "none" end')
-          LAST_BUILT="${LAST_BUILT:-none}"
+          # -w "%{http_code}" makes curl print only the HTTP status code.
+          EXISTING=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/$LATEST")
 
-          echo "Upstream latest: $LATEST | Last built: $LAST_BUILT | Force rebuild: ${{ github.event.inputs.force_rebuild }}"
+          # 200 = release exists, 404 = it does not. Anything else (500, 000 for
+          # a network failure, ...) means we genuinely don't know, so fail the
+          # run rather than risk rebuilding or overwriting a published version.
+          case "$EXISTING" in
+            200) RELEASE_EXISTS=true ;;
+            404) RELEASE_EXISTS=false ;;
+            *)
+              echo "::error::Could not check whether a release for $LATEST exists (HTTP $EXISTING). Not building."
+              exit 1
+              ;;
+          esac
+          echo "release_exists=$RELEASE_EXISTS" >> "$GITHUB_OUTPUT"
 
-          # is_new_version tracks a genuine upstream change and drives the
-          # notification below. should_build additionally honours force_rebuild,
-          # so manual re-runs of an already-built version build without
-          # re-notifying.
-          if [ "$LATEST" != "$LAST_BUILT" ] && [ "$LATEST" != "null" ]; then
+          echo "Upstream latest: $LATEST | Already released here: $RELEASE_EXISTS | Force rebuild: ${{ github.event.inputs.force_rebuild }}"
+
+          # is_new_version = upstream has a version we have no release for yet.
+          # It drives the "new release detected" notification below.
+          if [ "$RELEASE_EXISTS" = "false" ]; then
             echo "is_new_version=true" >> "$GITHUB_OUTPUT"
           else
             echo "is_new_version=false" >> "$GITHUB_OUTPUT"
           fi
 
-          if { [ "$LATEST" != "$LAST_BUILT" ] || [ "${{ github.event.inputs.force_rebuild }}" == "true" ]; } && [ "$LATEST" != "null" ]; then
+          # should_build additionally honours force_rebuild, so a manual re-run
+          # of an already-built version builds without re-notifying. That case
+          # is then stopped by the guard step below unless
+          # replace_existing_release is also checked.
+          if [ "$RELEASE_EXISTS" = "false" ] || [ "${{ github.event.inputs.force_rebuild }}" == "true" ]; then
             echo "new_version=$LATEST" >> "$GITHUB_OUTPUT"
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_build=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          # Does a release for the version we are about to build already exist?
-          # Checked by tag rather than by comparing against LAST_BUILT, so it is
-          # accurate even when the release list is ordered unexpectedly.
-          EXISTING=$(curl -s -o /dev/null -w "%{http_code}" \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            "https://api.github.com/repos/${{ github.repository }}/releases/tags/$LATEST")
-          if [ "$EXISTING" = "200" ]; then
-            echo "release_exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "release_exists=false" >> "$GITHUB_OUTPUT"
           fi
 
       # Rebuilding a tag that already has a release is destructive: compiling the
