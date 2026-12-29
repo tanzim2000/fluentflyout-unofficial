@@ -29,7 +29,11 @@ Every build here is compiled directly from upstream's public source by an automa
 
 Building from source yourself would get you the same result — this package just saves you that step, while respecting GPLv3 and crediting the original author for the work.
     </description>
-    <releaseNotes>https://github.com/tanzim2000/fluentflyout-unofficial/releases</releaseNotes>
+    <releaseNotes>
+Release notes and downloads: https://github.com/tanzim2000/fluentflyout-unofficial/releases
+
+__VIRUSTOTAL__
+    </releaseNotes>
   </metadata>
   <files>
     <file src="tools\**" target="tools" />
