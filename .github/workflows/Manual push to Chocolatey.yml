@@ -14,7 +14,7 @@ name: Manual Chocolatey Push
 # .msix files, signing.cer and SHA256SUMS.txt are already sitting in a GitHub
 # Release (the main pipeline's job), and only handles the Chocolatey packaging
 # step: check the release is safe to push, download its files, verify them
-# against the release's own SHA256SUMS.txt, fill in the templates from
+# against the release's own SHA256SUMS.txt, scan them with VirusTotal, fill in the templates from
 # whatever's currently committed in chocolatey/, then pack, push, and confirm
 # the package actually shows up on the feed.
 #
@@ -45,6 +45,10 @@ on:
         description: 'Tag as "-untested" (SemVer prerelease)?'
         type: boolean
         default: true
+      allow_detections:
+        description: 'Push even if VirusTotal flags a file? (review the reports first)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -59,10 +63,10 @@ jobs:
   manual-push:
     name: Manually Pushing Chocolatey Version
     runs-on: windows-latest
-    # Normal runtime is a few minutes, plus up to three minutes of listing
-    # polling. This only triggers on a genuinely hung step, instead of
+    # Normal runtime is several minutes, plus up to 50 for a slow VirusTotal
+    # scan and up to three for listing polling. This only triggers on a genuinely hung step, instead of
     # GitHub's default six-hour limit.
-    timeout-minutes: 20
+    timeout-minutes: 75
     env:
       # Inputs are passed to scripts through environment variables rather
       # than pasted straight into the script text with ${{ }}. Pasting them in
@@ -213,10 +217,32 @@ jobs:
             exit 1
           }
 
+      # Produces the report links that go into the package's release notes. An
+      # outage at VirusTotal does not block the push.
+      - name: Scan both .msix files with VirusTotal
+        id: scan
+        continue-on-error: true
+        timeout-minutes: 50
+        shell: pwsh
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          APP_TAG: v${{ steps.prep.outputs.app_version }}
+        run: ./.github/scripts/virustotal-scan.ps1 -Folder release-files -Tag $env:APP_TAG
+
+      - name: Stop if VirusTotal flagged a file
+        if: steps.scan.outputs.detections != '' && steps.scan.outputs.detections != '0' && !inputs.allow_detections
+        run: |
+          Write-Error "VirusTotal reported ${{ steps.scan.outputs.detections }} detection(s). Review the reports in this run's summary. To push anyway, re-run with 'Push even if VirusTotal flags a file' ticked."
+          exit 1
+
       - name: Fill in package templates
+        env:
+          VT_NOTES: ${{ steps.scan.outputs.notes }}
         run: |
           $pkgVer = "${{ steps.prep.outputs.pkg_version }}"
-          (Get-Content chocolatey\fluentflyout-unofficial.nuspec -Raw) -replace '__VERSION__', $pkgVer |
+          # .Replace() inserts the scan notes as plain text
+          $vtNotes = if ($env:VT_NOTES) { $env:VT_NOTES } else { 'The automatic VirusTotal scan did not complete for this build.' }
+          (Get-Content chocolatey\fluentflyout-unofficial.nuspec -Raw).Replace('__VERSION__', $pkgVer).Replace('__VIRUSTOTAL__', $vtNotes) |
             Set-Content chocolatey\fluentflyout-unofficial.nuspec
           (Get-Content chocolatey\tools\chocolateyinstall.ps1 -Raw) `
             -replace '__X64_SHA256__', "${{ steps.sums.outputs.x64_hash }}" `
