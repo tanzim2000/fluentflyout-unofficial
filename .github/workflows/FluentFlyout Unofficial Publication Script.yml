@@ -11,6 +11,8 @@
 #                                                     │                  │
 #                                                     └──> smoke-test <──┘
 #                                                              │
+#                                                         virus-scan
+#                                                              │
 #                                                           publish ──> publish-chocolatey ──> publish-report
 #
 # FAILURE BEHAVIOUR
@@ -18,6 +20,10 @@
 #   - smoke-test .msix fails               -> release cancelled entirely.
 #   - smoke-test installer .exe fails only -> release published as a prerelease with
 #                                             the .msix only; Chocolatey skipped.
+#   - virus-scan finds detections          -> GitHub release published; Chocolatey held
+#                                             back for a manual decision.
+#   - virus-scan cannot complete           -> everything still publishes, and the notes
+#                                             say the scan did not complete.
 #   - publish-report always runs and sends a single summary notification.
 #
 # STATE MODEL
@@ -30,6 +36,8 @@
 #   SIGNING_CERT_PFX_BASE64  Base64-encoded .pfx used to sign the .msix packages.
 #   CERT_PASSWORD            Password for the above .pfx.
 #   CHOCO_API_KEY            Chocolatey community feed push key.
+#   VT_API_KEY               VirusTotal API key. Optional; without it the scan is
+#                            skipped and no report links are published.
 #   NTFY_TOPIC               ntfy.sh topic for notifications. Optional; all
 #                            notification steps are skipped when unset.
 # ==============================================================================
@@ -772,12 +780,48 @@ jobs:
           }
 
   # ----------------------------------------------------------------------------
+  # Scans the signed .msix files with VirusTotal before anything is published, so
+  # the report links can go into the GitHub release notes and into the Chocolatey
+  # package itself, where moderators can see them.
+  #
+  # continue-on-error keeps a VirusTotal outage from blocking a release. If the
+  # step dies, its outputs are empty, which later jobs treat as "not scanned".
+  # ----------------------------------------------------------------------------
+  virus-scan:
+    name: Scanning With VirusTotal
+    needs: [check-release, sign-packages, smoke-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      scanned: ${{ steps.scan.outputs.scanned }}
+      detections: ${{ steps.scan.outputs.detections }}
+      notes: ${{ steps.scan.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download signed release assets
+        uses: actions/download-artifact@v7
+        with:
+          name: signed-release
+          path: output
+
+      - name: Scan both .msix files
+        id: scan
+        continue-on-error: true
+        timeout-minutes: 50
+        shell: pwsh
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          NEW_VERSION: ${{ needs.check-release.outputs.new_version }}
+        run: ./.github/scripts/virustotal-scan.ps1 -Folder output -Tag $env:NEW_VERSION
+
+  # ----------------------------------------------------------------------------
   # Creates the GitHub Release. The release tag always mirrors the upstream tag
   # exactly; Chocolatey versioning is handled separately in the next job.
   # ----------------------------------------------------------------------------
   publish:
     name: Publishing Release
-    needs: [check-release, sign-packages, package-installer, smoke-test]
+    needs: [check-release, sign-packages, package-installer, smoke-test, virus-scan]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -823,16 +867,20 @@ jobs:
             See `build-provenance.json` for the exact source commit and build run used, and `FluentFlyout_*_patched-source.zip` for the exact patched source this build was compiled from.
 
             ${{ needs.smoke-test.outputs.exe_pass == 'true' && 'New here? Download FluentFlyout_Installer.exe below and just run it - it handles everything (architecture detection, certificate trust, install, cleanup) on its own.' || '**Marked as a prerelease**: FluentFlyoutInstaller.exe failed automated smoke testing this build, so it is not attached. The .msix itself passed testing and is safe to use via the manual install steps in the README.' }}
+
+            ${{ needs.virus-scan.outputs.notes }}
           files: output/*
 
   # ----------------------------------------------------------------------------
   # Packs and pushes the Chocolatey package, then confirms it is actually listed.
-  # Skipped entirely when the installer failed smoke testing.
+  # Skipped entirely when the installer failed smoke testing, or when VirusTotal
+  # flagged a file. After reviewing a detection, use the Manual Chocolatey Push
+  # workflow to publish anyway.
   # ----------------------------------------------------------------------------
   publish-chocolatey:
     name: Publishing to Chocolatey
-    needs: [check-release, sign-packages, smoke-test, publish]
-    if: needs.smoke-test.outputs.exe_pass == 'true' && needs.check-release.outputs.publish_choco == 'true'
+    needs: [check-release, sign-packages, smoke-test, virus-scan, publish]
+    if: needs.smoke-test.outputs.exe_pass == 'true' && needs.check-release.outputs.publish_choco == 'true' && (needs.virus-scan.outputs.detections == '' || needs.virus-scan.outputs.detections == '0')
     runs-on: windows-latest
     # Includes the listing poll below, which can take up to three minutes.
     timeout-minutes: 25
@@ -874,6 +922,8 @@ jobs:
       # filled in here and never committed with real values.
       - name: Prepare Chocolatey package
         id: prep
+        env:
+          VT_NOTES: ${{ needs.virus-scan.outputs.notes }}
         run: |
           $ver = "${{ env.NEW_VERSION }}".TrimStart('v')
           $markUntested = "${{ needs.check-release.outputs.mark_untested }}"
@@ -882,7 +932,9 @@ jobs:
           echo "PKG_VER=$pkgVer" >> $env:GITHUB_ENV
           echo "pkg_ver=$pkgVer" >> $env:GITHUB_OUTPUT
 
-          (Get-Content chocolatey\fluentflyout-unofficial.nuspec -Raw) -replace '__VERSION__', $pkgVer | Set-Content chocolatey\fluentflyout-unofficial.nuspec
+          # .Replace() inserts the scan notes as plain text
+          $vtNotes = if ($env:VT_NOTES) { $env:VT_NOTES } else { 'The automatic VirusTotal scan did not complete for this build.' }
+          (Get-Content chocolatey\fluentflyout-unofficial.nuspec -Raw).Replace('__VERSION__', $pkgVer).Replace('__VIRUSTOTAL__', $vtNotes) | Set-Content chocolatey\fluentflyout-unofficial.nuspec
           (Get-Content chocolatey\tools\chocolateyinstall.ps1 -Raw) `
             -replace '__X64_SHA256__', "${{ steps.sums.outputs.x64_hash }}" `
             -replace '__ARM64_SHA256__', "${{ steps.sums.outputs.arm_hash }}" `
@@ -970,7 +1022,7 @@ jobs:
   # ----------------------------------------------------------------------------
   publish-report:
     name: Final Publish Report
-    needs: [check-release, build, sign-packages, package-installer, smoke-test, publish, publish-chocolatey]
+    needs: [check-release, build, sign-packages, package-installer, smoke-test, virus-scan, publish, publish-chocolatey]
     # Gated on should_build so scheduled runs that find nothing to build stay
     # silent instead of reporting a failure for a version that was never built.
     if: always() && needs.check-release.outputs.should_build == 'true'
@@ -995,6 +1047,9 @@ jobs:
           CHOCO_VERIFIED="${{ needs.publish-chocolatey.outputs.choco_verified }}"
           CHOCO_ERROR="${{ needs.publish-chocolatey.outputs.choco_error }}"
           PKG_VER="${{ needs.publish-chocolatey.outputs.pkg_ver }}"
+          CHOCO_WANTED="${{ needs.check-release.outputs.publish_choco }}"
+          VT_SCANNED="${{ needs.virus-scan.outputs.scanned }}"
+          VT_DETECTIONS="${{ needs.virus-scan.outputs.detections }}"
 
           # Walk the pipeline in order and report the first stage that broke.
           # A 'cancelled' result here is almost always a timeout-minutes hit,
@@ -1032,6 +1087,11 @@ jobs:
             PRIORITY="high"
             TAGS="x"
             BODY="Everything built and tested fine, but creating the GitHub Release for ${{ env.NEW_VERSION }} failed. Details: $RUN_URL"
+          elif [ "$CHOCO_WANTED" = "true" ] && [ "${VT_DETECTIONS:-0}" != "0" ]; then
+            TITLE="FluentFlyout Unofficial ${{ env.NEW_VERSION }} held back from Chocolatey"
+            PRIORITY="high"
+            TAGS="warning"
+            BODY="New GitHub Release for ${{ env.NEW_VERSION }} is live, but VirusTotal reported $VT_DETECTIONS detection(s), so it was not pushed to Chocolatey. Review the reports linked in the release notes. Details: $RUN_URL"
           elif [ "$CHOCO_ATTEMPTED" != "true" ]; then
             TITLE="FluentFlyout Unofficial ${{ env.NEW_VERSION }} published"
             PRIORITY="low"
@@ -1051,6 +1111,11 @@ jobs:
             else
               BODY="New GitHub Release for ${{ env.NEW_VERSION }} is live. But, publishing to Chocolatey has failed. Details: $RUN_URL"
             fi
+          fi
+
+          # Only worth mentioning once a release actually exists
+          if [ "$GITHUB_OK" = "true" ] && [ "$VT_SCANNED" != "true" ]; then
+            BODY="$BODY Note: the VirusTotal scan did not complete, so no report links were published."
           fi
 
           curl -s \
